@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"html"
 	"io/fs"
@@ -18,6 +17,7 @@ import (
 	"time"
 	"text/tabwriter"
 
+	cli "github.com/urfave/cli/v2"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 	ghtml "github.com/yuin/goldmark/renderer/html"
@@ -39,62 +39,183 @@ type loadResult struct {
 }
 
 func main() {
-	var (
-		inputRoot       = flag.String("input", "codex-root", "Path to codex root, sessions dir, or a single .jsonl file")
-		outputDir       = flag.String("output", ".", "Output directory for per-session files")
-		formatFlag      = flag.String("format", "html", "Output format: html or markdown")
-		timeFormat      = flag.String("time-format", "2006-01-02 15:04:05 -0700", "Time format for timestamps")
-		tzName          = flag.String("tz", "", "Optional IANA timezone (e.g. America/Los_Angeles). Defaults to local time")
-		rolesFlag       = flag.String("roles", "", "Comma-separated roles to include (default: all)")
-		sessionFilter   = flag.String("session", "", "Restore or list a specific session ID (or substring)")
-		listFlag        = flag.Bool("list", false, "List available sessions and exit")
-		includeOther    = flag.Bool("include-other", true, "Include non-message response items (excluding tool calls)")
-		includeToolCall = flag.Bool("include-tool-calls", false, "Include tool call items (custom_tool_call/custom_tool_call_output/function_call/function_call_output)")
-	)
-	flag.Parse()
-	if flag.NArg() > 0 {
-		if flag.NArg() > 1 {
-			log.Fatalf("unexpected extra arguments: %v", flag.Args()[1:])
-		}
-		*inputRoot = flag.Arg(0)
+	app := &cli.App{
+		Name:  "restore-conversation",
+		Usage: "Restore conversations from codex session files",
+		Flags: commonFlags(),
+		Action: func(c *cli.Context) error {
+			return runRestore(c)
+		},
+		Commands: []*cli.Command{
+			{
+				Name:  "list",
+				Usage: "List sessions with creation and last message time",
+				Flags: listFlags(),
+				Action: func(c *cli.Context) error {
+					return runList(c)
+				},
+			},
+		},
 	}
 
-	loc := time.Local
-	if strings.TrimSpace(*tzName) != "" {
-		loaded, err := time.LoadLocation(*tzName)
-		if err != nil {
-			log.Fatalf("invalid timezone %q: %v", *tzName, err)
-		}
-		loc = loaded
+	if err := app.Run(os.Args); err != nil {
+		log.Fatal(err)
 	}
+}
 
-	if *listFlag {
-		if err := listSessions(*inputRoot, *sessionFilter, *timeFormat, loc); err != nil {
-			log.Fatalf("list failed: %v", err)
-		}
-		return
+func commonFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:  "input",
+			Value: "codex-root",
+			Usage: "Path to codex root, sessions dir, or a single .jsonl file",
+		},
+		&cli.StringFlag{
+			Name:  "output",
+			Value: ".",
+			Usage: "Output directory for per-session files",
+		},
+		&cli.StringFlag{
+			Name:  "format",
+			Value: "html",
+			Usage: "Output format: html or markdown",
+		},
+		&cli.StringFlag{
+			Name:  "time-format",
+			Value: "2006-01-02 15:04:05 -0700",
+			Usage: "Time format for timestamps",
+		},
+		&cli.StringFlag{
+			Name:  "tz",
+			Usage: "Optional IANA timezone (e.g. America/Los_Angeles). Defaults to local time",
+		},
+		&cli.StringFlag{
+			Name:  "roles",
+			Usage: "Comma-separated roles to include (default: all)",
+		},
+		&cli.StringFlag{
+			Name:  "session",
+			Usage: "Restore or list a specific session ID (or substring)",
+		},
+		&cli.BoolFlag{
+			Name:  "list",
+			Usage: "(deprecated) Use `list` subcommand instead",
+			Hidden: true,
+		},
+		&cli.BoolFlag{
+			Name:  "include-other",
+			Value: true,
+			Usage: "Include non-message response items (excluding tool calls)",
+		},
+		&cli.BoolFlag{
+			Name:  "include-tool-calls",
+			Usage: "Include tool call items (custom_tool_call/custom_tool_call_output/function_call/function_call_output)",
+		},
 	}
+}
 
-	roleFilter := parseRoleFilter(*rolesFlag)
+func listFlags() []cli.Flag {
+	return []cli.Flag{
+		&cli.StringFlag{
+			Name:  "input",
+			Value: "codex-root",
+			Usage: "Path to codex root, sessions dir, or a single .jsonl file",
+		},
+		&cli.StringFlag{
+			Name:  "time-format",
+			Value: "2006-01-02 15:04:05 -0700",
+			Usage: "Time format for timestamps",
+		},
+		&cli.StringFlag{
+			Name:  "tz",
+			Usage: "Optional IANA timezone (e.g. America/Los_Angeles). Defaults to local time",
+		},
+		&cli.StringFlag{
+			Name:  "session",
+			Usage: "List a specific session ID (or substring/index)",
+		},
+	}
+}
 
-	result, err := loadAll(*inputRoot, *includeOther, *includeToolCall, roleFilter, *sessionFilter)
+func runRestore(c *cli.Context) error {
+	inputRoot, err := inputFromContext(c)
 	if err != nil {
-		log.Fatalf("load failed: %v", err)
+		return err
+	}
+	loc, err := locationFromTZ(c.String("tz"))
+	if err != nil {
+		return err
 	}
 
-	format := strings.ToLower(strings.TrimSpace(*formatFlag))
+	if c.Bool("list") {
+		fmt.Fprintln(os.Stderr, "warning: --list is deprecated; use `list` subcommand instead")
+		return runList(c)
+	}
+
+	roleFilter := parseRoleFilter(c.String("roles"))
+	result, err := loadAll(
+		inputRoot,
+		c.Bool("include-other"),
+		c.Bool("include-tool-calls"),
+		roleFilter,
+		c.String("session"),
+	)
+	if err != nil {
+		return fmt.Errorf("load failed: %w", err)
+	}
+
+	format := strings.ToLower(strings.TrimSpace(c.String("format")))
 	switch format {
 	case "markdown", "md":
-		if err := writeMarkdownPerSession(*outputDir, result, *timeFormat, loc); err != nil {
-			log.Fatalf("write failed: %v", err)
+		if err := writeMarkdownPerSession(c.String("output"), result, c.String("time-format"), loc); err != nil {
+			return fmt.Errorf("write failed: %w", err)
 		}
 	case "html", "htm":
-		if err := writeHTMLPerSession(*outputDir, result, *timeFormat, loc); err != nil {
-			log.Fatalf("write failed: %v", err)
+		if err := writeHTMLPerSession(c.String("output"), result, c.String("time-format"), loc); err != nil {
+			return fmt.Errorf("write failed: %w", err)
 		}
 	default:
-		log.Fatalf("unsupported format: %s (use markdown or html)", format)
+		return fmt.Errorf("unsupported format: %s (use markdown or html)", format)
 	}
+	return nil
+}
+
+func runList(c *cli.Context) error {
+	inputRoot, err := inputFromContext(c)
+	if err != nil {
+		return err
+	}
+	loc, err := locationFromTZ(c.String("tz"))
+	if err != nil {
+		return err
+	}
+	if err := listSessions(inputRoot, c.String("session"), c.String("time-format"), loc); err != nil {
+		return fmt.Errorf("list failed: %w", err)
+	}
+	return nil
+}
+
+func inputFromContext(c *cli.Context) (string, error) {
+	args := c.Args().Slice()
+	if len(args) == 0 {
+		return c.String("input"), nil
+	}
+	if len(args) == 1 {
+		return args[0], nil
+	}
+	return "", fmt.Errorf("unexpected extra arguments: %v", args[1:])
+}
+
+func locationFromTZ(tzName string) (*time.Location, error) {
+	loc := time.Local
+	if strings.TrimSpace(tzName) == "" {
+		return loc, nil
+	}
+	loaded, err := time.LoadLocation(tzName)
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", tzName, err)
+	}
+	return loaded, nil
 }
 
 var mdRenderer = goldmark.New(
