@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 	"time"
 	"text/tabwriter"
 
-	cli "github.com/urfave/cli/v2"
+	cli "github.com/urfave/cli/v3"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
 	ghtml "github.com/yuin/goldmark/renderer/html"
@@ -39,26 +40,22 @@ type loadResult struct {
 }
 
 func main() {
-	app := &cli.App{
+	cmd := &cli.Command{
 		Name:  "restore-conversation",
 		Usage: "Restore conversations from codex session files",
 		Flags: commonFlags(),
-		Action: func(c *cli.Context) error {
-			return runRestore(c)
-		},
+		Action: runRestore,
 		Commands: []*cli.Command{
 			{
 				Name:  "list",
 				Usage: "List sessions with creation and last message time",
 				Flags: listFlags(),
-				Action: func(c *cli.Context) error {
-					return runList(c)
-				},
+				Action: runList,
 			},
 		},
 	}
 
-	if err := app.Run(os.Args); err != nil {
+	if err := cmd.Run(context.Background(), os.Args); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -100,7 +97,6 @@ func commonFlags() []cli.Flag {
 		&cli.BoolFlag{
 			Name:  "list",
 			Usage: "(deprecated) Use `list` subcommand instead",
-			Hidden: true,
 		},
 		&cli.BoolFlag{
 			Name:  "include-other",
@@ -137,7 +133,8 @@ func listFlags() []cli.Flag {
 	}
 }
 
-func runRestore(c *cli.Context) error {
+func runRestore(ctx context.Context, c *cli.Command) error {
+	_ = ctx
 	inputRoot, err := inputFromContext(c)
 	if err != nil {
 		return err
@@ -149,7 +146,7 @@ func runRestore(c *cli.Context) error {
 
 	if c.Bool("list") {
 		fmt.Fprintln(os.Stderr, "warning: --list is deprecated; use `list` subcommand instead")
-		return runList(c)
+		return runList(ctx, c)
 	}
 
 	roleFilter := parseRoleFilter(c.String("roles"))
@@ -180,7 +177,8 @@ func runRestore(c *cli.Context) error {
 	return nil
 }
 
-func runList(c *cli.Context) error {
+func runList(ctx context.Context, c *cli.Command) error {
+	_ = ctx
 	inputRoot, err := inputFromContext(c)
 	if err != nil {
 		return err
@@ -195,7 +193,7 @@ func runList(c *cli.Context) error {
 	return nil
 }
 
-func inputFromContext(c *cli.Context) (string, error) {
+func inputFromContext(c *cli.Command) (string, error) {
 	args := c.Args().Slice()
 	if len(args) == 0 {
 		return c.String("input"), nil
